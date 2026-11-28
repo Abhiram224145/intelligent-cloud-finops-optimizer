@@ -4,6 +4,7 @@ import plotly.express as px
 from notification_system import create_notification
 from aws_connector import get_aws_resources, detect_resource_waste
 from analyzer import analyze_resources
+from intelligence.peak_time_analysis import analyze_peak_times 
 from intelligence.optimization.what_if_simulator import simulate_optimization
 from auth import show_login, get_all_users, update_user_role
 
@@ -62,6 +63,7 @@ page = st.sidebar.radio(
         "Optimization Recommendations",
         "Notifications & Approvals",
         "What-if Cost Simulator",
+        "Peak-Time Analysis",
         "Reports",
     ],
 )
@@ -696,9 +698,20 @@ if page == 'Optimization Recommendations':
 
         def get_priority(row):
             rec = str(row.get("recommendation", "")).lower()
+            peak_risk = bool(row.get("peak_risk", False))
+            history_status = str(
+                row.get("peak_history_status", "Unavailable")
+            ).lower()
+
+            # Historical high CPU/memory peaks need the highest review priority.
+            if peak_risk or "high peak workload" in rec:
+                return "High"
             if "idle" in rec:
                 return "High"
-            elif "downsiz" in rec:
+            # Missing history must be reviewed before any downsizing decision.
+            if history_status != "available":
+                return "Medium"
+            if "downsiz" in rec or "peak-time review" in rec:
                 return "Medium"
             return "Low"
 
@@ -728,6 +741,12 @@ if page == 'Optimization Recommendations':
                 "resource_type",
                 "recommendation",
                 "Priority",
+                "peak_cpu",
+                "peak_memory",
+                "p95_cpu",
+                "p95_memory",
+                "peak_risk",
+                "peak_history_status",
                 "estimated_savings"
             ]
             if col in filtered_recommendations.columns
@@ -1037,4 +1056,152 @@ elif page == "What-if Cost Simulator":
     st.caption(
         "Simulation only. No actual cloud resources are stopped or modified."
     )
+
+# -----------------------------------------
+# PEAK-TIME RESOURCE ANALYSIS
+# -----------------------------------------
+
+if page == "Peak-Time Analysis":
+
+    st.header("📈 Peak-Time Cloud Resource Analysis")
+
+    st.write(
+        "Analyse historical CPU and memory utilization "
+        "to identify peak workloads and recurring peak hours."
+    )
+
+    try:
+        peak_results, error = analyze_peak_times()
+
+        if error:
+            st.error(error)
+
+        else:
+            history = pd.read_csv(
+                "intelligence/resource_history.csv"
+            )
+
+            history["timestamp"] = pd.to_datetime(
+                history["timestamp"], errors="coerce"
+            )
+
+            history = history.dropna(
+                subset=["timestamp"]
+            )
+
+            resources = peak_results["resource_id"].tolist()
+
+            selected_resource = st.selectbox(
+                "Select Cloud Resource",
+                resources
+            )
+
+            summary = peak_results[
+                peak_results["resource_id"] == selected_resource
+            ].iloc[0]
+
+            resource_history = history[
+                history["resource_id"] == selected_resource
+            ].sort_values("timestamp")
+
+            st.subheader("Resource Utilization Metrics")
+
+            col1, col2, col3, col4 = st.columns(4)
+
+            col1.metric(
+                "Average CPU",
+                f"{summary['average_cpu']}%"
+            )
+
+            col2.metric(
+                "Peak CPU",
+                f"{summary['peak_cpu']}%"
+            )
+
+            col3.metric(
+                "P95 CPU",
+                f"{summary['p95_cpu']}%"
+            )
+
+            col4.metric(
+                "Peak Memory",
+                f"{summary['peak_memory']}%"
+            )
+
+            st.subheader("CPU and Memory Peak-Time Trends")
+
+            cpu_chart = px.line(
+                resource_history,
+                x="timestamp",
+                y="cpu_usage",
+                markers=True,
+                title="CPU Utilization Over Time",
+                template="plotly_dark"
+            )
+
+            cpu_chart.update_layout(
+                xaxis_title="Time",
+                yaxis_title="CPU Usage (%)"
+            )
+
+            st.plotly_chart(
+                cpu_chart,
+                use_container_width=True
+            )
+
+            memory_chart = px.line(
+                resource_history,
+                x="timestamp",
+                y="memory_usage",
+                markers=True,
+                title="Memory Utilization Over Time",
+                template="plotly_dark"
+            )
+
+            memory_chart.update_layout(
+                xaxis_title="Time",
+                yaxis_title="Memory Usage (%)"
+            )
+
+            st.plotly_chart(
+                memory_chart,
+                use_container_width=True
+            )
+
+            st.subheader("Peak-Time Detection Results")
+
+            st.write(
+                "CPU Peak Timestamp:",
+                summary["cpu_peak_timestamp"]
+            )
+
+            st.write(
+                "Memory Peak Timestamp:",
+                summary["memory_peak_timestamp"]
+            )
+
+            st.write(
+                "Recurring CPU Peak Hours:",
+                ", ".join(summary["recurring_cpu_peak_hours"])
+                or "No recurring peaks detected"
+            )
+
+            st.write(
+                "Recurring Memory Peak Hours:",
+                ", ".join(summary["recurring_memory_peak_hours"])
+                or "No recurring peaks detected"
+            )
+
+            st.subheader("Detailed Peak Analysis")
+
+            st.dataframe(
+                peak_results,
+                use_container_width=True,
+                hide_index=True
+            )
+
+    except Exception as error:
+        st.error(
+            f"Peak-Time Analysis Error: {error}"
+        )
 
